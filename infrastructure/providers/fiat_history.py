@@ -17,6 +17,14 @@ from ports import Clock, HistoryProvider
 logger = logging.getLogger(__name__)
 
 BITSTAMP_OHLC_URL = "https://www.bitstamp.net/api/v2/ohlc/eurusd/"
+CRYPTO_MARKETS = {
+    ("BTC", "USD"): "btcusd",
+    ("BTC", "EUR"): "btceur",
+    ("BTC", "RUB"): "btcusd",
+    ("ETH", "USD"): "ethusd",
+    ("ETH", "EUR"): "etheur",
+    ("ETH", "RUB"): "ethusd",
+}
 TWELVEDATA_TIME_SERIES_URL = "https://api.twelvedata.com/time_series"
 BITSTAMP_SOURCE = "bitstamp"
 TWELVEDATA_SOURCE = "twelvedata"
@@ -232,6 +240,7 @@ class FiatHistoryProvider(HistoryProvider):
         bitstamp_chunk_limit: int = BITSTAMP_MAX_CANDLES,
         twelvedata_chunk_limit: int = TWELVEDATA_MAX_CANDLES,
         timeout: float = 10.0,
+        include_crypto: bool = False,
     ) -> None:
         if bitstamp_chunk_limit < 1 or bitstamp_chunk_limit > BITSTAMP_MAX_CANDLES:
             raise ValueError(f"bitstamp_chunk_limit должен быть в диапазоне 1..{BITSTAMP_MAX_CANDLES}")
@@ -247,6 +256,7 @@ class FiatHistoryProvider(HistoryProvider):
         self._bitstamp_chunk_limit = bitstamp_chunk_limit
         self._twelvedata_chunk_limit = twelvedata_chunk_limit
         self._timeout = timeout
+        self._include_crypto = include_crypto
 
     async def _request_json(
         self,
@@ -309,8 +319,17 @@ class FiatHistoryProvider(HistoryProvider):
             raise _unavailable_error(correlation_id) from exc
 
     async def _fetch_bitstamp_chunk(
-        self, chunk_start: datetime, chunk_end: datetime, correlation_id: UUID
+            self,
+            chunk_start: datetime,
+            chunk_end: datetime,
+            correlation_id: UUID,
+            *,
+            market_symbol: str = "eurusd",
     ) -> list[tuple[datetime, Decimal]]:
+        url = (
+            self._bitstamp_url if market_symbol == "eurusd"
+            else f"https://www.bitstamp.net/api/v2/ohlc/{market_symbol}/"
+        )
         params = {
             "step": "3600",
             "exclude_current_candle": "true",
@@ -319,7 +338,7 @@ class FiatHistoryProvider(HistoryProvider):
             "end": str(int(chunk_end.timestamp())),
         }
         payload = await self._request_json(
-            self._bitstamp_url,
+            url,
             params=params,
             headers=None,
             operation="bitstamp.ohlc",
@@ -345,11 +364,11 @@ class FiatHistoryProvider(HistoryProvider):
                 seconds = int(ts)
                 if seconds <= 0:
                     continue
-                open_at = floor_hour(datetime.fromtimestamp(seconds, tz=UTC))
+                open_at = datetime.fromtimestamp(seconds, tz=UTC)
             except (ValueError, OverflowError, OSError):
                 continue
             price = _parse_positive_decimal(row.get("close"))
-            if price is None:
+            if price is None or open_at != floor_hour(open_at):
                 continue
             points.append((open_at + HOUR, price))
         return points
@@ -362,7 +381,7 @@ class FiatHistoryProvider(HistoryProvider):
             "interval": "1h",
             "timezone": "UTC",
             "start_date": chunk_start.strftime("%Y-%m-%d %H:%M:%S"),
-            "end_date": chunk_end.strftime("%Y-%m-%d %H:%M:%S"),
+            "end_date": (chunk_end + HOUR - timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S"),
             "outputsize": str(self._twelvedata_chunk_limit),
             "order": "ASC",
         }
@@ -399,27 +418,33 @@ class FiatHistoryProvider(HistoryProvider):
             if not isinstance(row, dict):
                 continue
             open_at = _parse_twelvedata_datetime(row.get("datetime"))
-            if open_at is None:
+            if open_at is None or open_at != floor_hour(open_at):
                 continue
             price = _parse_positive_decimal(row.get("close"))
             if price is None:
                 continue
-            points.append((floor_hour(open_at) + HOUR, price))
+            points.append((open_at + HOUR, price))
         return points
 
-    async def _fetch_eur_usd(
-        self,
-        open_start: datetime,
-        open_end: datetime,
-        *,
-        first_close: datetime,
-        last_close: datetime,
-        correlation_id: UUID,
+    async def _fetch_bitstamp_series(
+            self,
+            market_symbol: str,
+            open_start: datetime,
+            open_end: datetime,
+            *,
+            first_close: datetime,
+            last_close: datetime,
+            correlation_id: UUID,
     ) -> dict[datetime, Decimal]:
         chunks = [
-            await self._fetch_bitstamp_chunk(chunk_start, chunk_end, correlation_id)
+            await self._fetch_bitstamp_chunk(
+                chunk_start,
+                chunk_end,
+                correlation_id,
+                market_symbol=market_symbol,
+            )
             for chunk_start, chunk_end in _iter_chunks(
-                open_start, open_end, self._bitstamp_chunk_limit
+                open_start, open_end, self._bitstamp_chunk_limit,
             )
         ]
         return _merge_candles(chunks, first_close=first_close, last_close=last_close)
@@ -444,79 +469,86 @@ class FiatHistoryProvider(HistoryProvider):
         return _merge_candles(chunks, first_close=first_close, last_close=last_close)
 
     async def get_series_batch(
-        self, pairs: Sequence[AssetPair], start: datetime, end: datetime
+            self, pairs: Sequence[AssetPair], start: datetime, end: datetime
     ) -> Sequence[Quote]:
-        """Fetch aligned closed hourly series for multiple fiat pairs in one shared pass."""
-        start_utc, end_utc = _require_aware_range(start, end)
-        if not pairs:
-            return []
-
+        start, end = _require_aware_range(start, end)
+        fiat_pairs = [
+            pair for pair in pairs
+            if pair.kind != "crypto" or not self._include_crypto
+        ]
         correlation_id = uuid4()
-        _validate_fiat_pairs(pairs, correlation_id)
+        _validate_fiat_pairs(fiat_pairs, correlation_id)
 
-        now_utc = self._clock.now().astimezone(UTC)
-        current_hour = floor_hour(now_utc)
-        effective_end = min(end_utc, current_hour)
-        if start_utc > effective_end:
+        markets_by_pair: dict[UUID, str] = {}
+        if self._include_crypto:
+            for pair in pairs:
+                if pair.kind != "crypto":
+                    continue
+                market = CRYPTO_MARKETS.get((pair.base_code, pair.quote_code))
+                if market is None:
+                    raise AppError(
+                        ErrorCode.INVALID_PAIR,
+                        INVALID_PAIR_MESSAGE,
+                        retryable=False,
+                        correlation_id=correlation_id,
+                    )
+                markets_by_pair[pair.id] = market
+
+        first_close = floor_hour(start)
+        if first_close < start:
+            first_close += HOUR
+        last_close = min(floor_hour(end), floor_hour(self._clock.now()))
+        if not pairs or first_close > last_close:
             return []
+        open_start, open_end = first_close - HOUR, last_close - HOUR
 
-        start_floor = floor_hour(start_utc)
-        first_close = start_floor if start_utc == start_floor else start_floor + HOUR
-        last_close = floor_hour(effective_end)
-        if first_close > last_close:
-            return []
+        markets = set(markets_by_pair.values())
+        if any("EUR" in (pair.base_code, pair.quote_code) for pair in fiat_pairs):
+            markets.add("eurusd")
 
-        open_start = first_close - HOUR
-        open_end = last_close - HOUR
-
-        need_eur_usd = any(
-            "EUR" in (pair.base_code, pair.quote_code) for pair in pairs
-        )
-        need_usd_rub = any(
-            "RUB" in (pair.base_code, pair.quote_code) for pair in pairs
-        )
-
-        eur_usd: dict[datetime, Decimal] = {}
-        usd_rub: dict[datetime, Decimal] = {}
-
-        if need_eur_usd and need_usd_rub:
-            eur_usd, usd_rub = await asyncio.gather(
-                self._fetch_eur_usd(
-                    open_start,
-                    open_end,
-                    first_close=first_close,
-                    last_close=last_close,
-                    correlation_id=correlation_id,
-                ),
-                self._fetch_usd_rub(
-                    open_start,
-                    open_end,
-                    first_close=first_close,
-                    last_close=last_close,
-                    correlation_id=correlation_id,
-                ),
-            )
-        elif need_eur_usd:
-            eur_usd = await self._fetch_eur_usd(
-                open_start,
-                open_end,
+        requests = {
+            market: self._fetch_bitstamp_series(
+                market, open_start, open_end,
                 first_close=first_close,
                 last_close=last_close,
                 correlation_id=correlation_id,
             )
-        elif need_usd_rub:
-            usd_rub = await self._fetch_usd_rub(
-                open_start,
-                open_end,
+            for market in sorted(markets)
+        }
+        if any("RUB" in (pair.base_code, pair.quote_code) for pair in pairs):
+            requests["USD/RUB"] = self._fetch_usd_rub(
+                open_start, open_end,
                 first_close=first_close,
                 last_close=last_close,
                 correlation_id=correlation_id,
             )
 
+        fetched = await asyncio.gather(*requests.values())
+        series = dict(zip(requests, fetched, strict=True))
+        eur_usd = series.get("eurusd", {})
+        usd_rub = series.get("USD/RUB", {})
         received_at = self._clock.now().astimezone(UTC)
         quotes: list[Quote] = []
+
         for pair in pairs:
-            quotes.extend(_build_pair_quotes(pair, eur_usd, usd_rub, received_at))
+            if pair.kind != "crypto":
+                quotes.extend(_build_pair_quotes(pair, eur_usd, usd_rub, received_at))
+                continue
+
+            prices = series[markets_by_pair[pair.id]]
+            source = BITSTAMP_SOURCE
+            if pair.quote_code == "RUB":
+                source = CROSS_SOURCE
+                prices = {
+                    hour: price * usd_rub[hour]
+                    for hour, price in prices.items()
+                    if hour in usd_rub
+                }
+
+            quotes.extend(
+                Quote(pair.id, price, source, hour, received_at)
+                for hour, price in prices.items()
+            )
         return quotes
 
     async def get_series(

@@ -281,6 +281,7 @@ class FiatHistorySyncWorker:
         load_fiat_pairs: Callable[[], Awaitable[Sequence[AssetPair]]],
         *,
         history_days: int = 30,
+        include_crypto: bool = False,
         retry_cooldown: timedelta = timedelta(minutes=5),
     ) -> None:
         if history_days <= 0:
@@ -291,6 +292,7 @@ class FiatHistorySyncWorker:
         self._scheduler = scheduler
         self._load_fiat_pairs = load_fiat_pairs
         self._history_days = history_days
+        self._include_crypto = include_crypto
         self._retry_cooldown = retry_cooldown
         self._synced_hour: dict[str, datetime | None] = {"bitstamp": None, "rub": None}
         self._retry_after: dict[str, datetime | None] = {"bitstamp": None, "rub": None}
@@ -310,7 +312,8 @@ class FiatHistorySyncWorker:
         if not quotes:
             return
         async with self._open_uow() as uow:
-            await uow.quotes.save(quotes, kind="hour")
+            for offset in range(0, len(quotes), 1000):
+                await uow.quotes.save(quotes[offset:offset + 1000], kind="hour")
             await uow.commit()
 
     def _mark_retry(self, group: str, now: datetime, exc: AppError) -> None:
@@ -461,7 +464,10 @@ class FiatHistorySyncWorker:
         now = self._clock.now().astimezone(UTC)
         current_hour = _floor_hour(now)
         window_start = current_hour - timedelta(days=self._history_days)
-        fiat_pairs = [pair for pair in await self._load_fiat_pairs() if pair.kind == "fiat"]
+        fiat_pairs = [
+            pair for pair in await self._load_fiat_pairs()
+            if pair.kind == "fiat" or (self._include_crypto and pair.kind == "crypto")
+        ]
         if not fiat_pairs:
             return False
 
@@ -517,7 +523,10 @@ class FiatHistorySyncWorker:
         if not bitstamp_due and not rub_due:
             return False
 
-        fiat_pairs = [pair for pair in await self._load_fiat_pairs() if pair.kind == "fiat"]
+        fiat_pairs = [
+            pair for pair in await self._load_fiat_pairs()
+            if pair.kind == "fiat" or (self._include_crypto and pair.kind == "crypto")
+        ]
         if not fiat_pairs:
             return False
 

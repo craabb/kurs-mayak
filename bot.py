@@ -163,6 +163,7 @@ async def main() -> None:
             http_client,
             twelvedata_api_key,
             clock,
+            include_crypto=True,
         )
         currencyapi = CurrencyApiQuoteProvider(
             http_client,
@@ -205,6 +206,7 @@ async def main() -> None:
                         deps.clock,
                         deps.scheduler,
                         load_pairs,
+                        include_crypto=True,
                     ),
                 ],
             ),
