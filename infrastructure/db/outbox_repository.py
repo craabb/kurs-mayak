@@ -130,12 +130,13 @@ class PostgresOutboxRepository:
         )
         await self._session.flush()
 
-    async def cancel_for_alert(self, alert_id: UUID) -> None:
+    async def cancel_for_alert(self, alert_id: UUID, *, include_sending: bool = True) -> None:
+        statuses = ("pending", "retry", "sending") if include_sending else ("pending", "retry")
         await self._session.execute(
             update(NotificationOutboxModel)
             .where(
                 NotificationOutboxModel.alert_id == alert_id,
-                NotificationOutboxModel.status.in_(("pending", "retry", "sending")),
+                NotificationOutboxModel.status.in_(statuses),
             )
             .values(status="cancelled")
         )

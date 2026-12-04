@@ -169,6 +169,7 @@ class DialogSession:
 class ErrorCode(StrEnum):
     UNSUPPORTED_ASSET = "UnsupportedAsset"
     INVALID_PAIR = "InvalidPair"
+    INVALID_CONDITION = "InvalidCondition"
     INVALID_NUMBER = "InvalidNumber"
     NON_POSITIVE_VALUE = "NonPositiveValue"
     PRECISION_EXCEEDED = "PrecisionExceeded"
