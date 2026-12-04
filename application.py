@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
+from alerts import AlertManagementService
 from ports import (
     Clock,
     HistoryProvider,
@@ -62,7 +63,7 @@ def build_application[Bot, Worker](
     *,
     build_market: Callable[[QuoteProvider, OpenUnitOfWork, Clock], MarketServices],
     build_dynamics: Callable[[HistoryProvider, OpenUnitOfWork, Clock], DynamicsService],
-    build_alerts: Callable[[OpenUnitOfWork, IdGenerator], AlertService],
+    build_alerts: Callable[[OpenUnitOfWork, IdGenerator], AlertService] = AlertManagementService,
     build_bot: Callable[[Services, OpenUnitOfWork, Messenger], Bot],
     build_worker: Callable[[Services, Adapters], Worker],
 ) -> Application[Bot, Worker]:

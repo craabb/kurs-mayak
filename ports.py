@@ -80,7 +80,7 @@ class OutboxRepository(Protocol):
         """Обрыв после отправки: факт принятия Telegram неизвестен (HLD 8.1)."""
         ...
 
-    async def cancel_for_alert(self, alert_id: UUID) -> None:
+    async def cancel_for_alert(self, alert_id: UUID, *, include_sending: bool = True) -> None:
         """Отмена pending/retry/sending при удалении уведомления (HLD 6.3)."""
         ...
 

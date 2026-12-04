@@ -109,6 +109,7 @@ class PostgresAlertRepository:
         exists = await self._session.scalar(
             select(AlertModel.id)
             .where(AlertModel.id == alert_id, AlertModel.user_id == user_id)
+            .with_for_update()
         )
         if exists is None:
             raise AppError(
@@ -128,7 +129,7 @@ class PostgresAlertRepository:
         )
 
         await self._session.execute(
-            delete(AlertModel).where(AlertModel.id == alert_id)
+            delete(AlertModel).where(AlertModel.id == alert_id, AlertModel.user_id == user_id)
         )
         await self._session.flush()
 
