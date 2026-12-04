@@ -1,9 +1,9 @@
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, time as dt_time
 from os import environ
-from typing import Any
+from typing import Any, Protocol
 from uuid import UUID
 
 from aiogram import Bot, Dispatcher
@@ -17,8 +17,9 @@ from infrastructure.db.pair_catalog import list_enabled_pairs
 from infrastructure.db.session_repository import PostgresSessionRepository
 from infrastructure.db.unit_of_work import build_open_uow
 from infrastructure.providers.currencyapi import DEFAULT_BASE_URL, CurrencyApiQuoteProvider
+from infrastructure.providers.fiat_history import FiatHistoryProvider
 from infrastructure.providers.market_fallbacks import MarketFallbackQuoteProvider
-from market import DEFAULT_UPDATE_TIME_UTC, FiatCacheSyncWorker, build_market
+from market import DEFAULT_UPDATE_TIME_UTC, FiatCacheSyncWorker, FiatHistorySyncWorker, build_market
 from ports import Scheduler, SessionRepository
 from services import ConversionService, DynamicsService, RateService
 from telegram_conversion import create_conversion_router
@@ -29,10 +30,42 @@ from telegram_rates import RATE_TITLES, create_rate_router, render_rate_for_sess
 
 
 class _UnconfiguredPort:
-    """Placeholder for ports wired in later slices (history loading, alerts)."""
+    """Placeholder for ports wired in later slices (alerts)."""
 
     def __getattr__(self, name: str) -> Any:
         raise NotImplementedError(f"Порт {name} ещё не подключён")
+
+
+class _SyncWorker(Protocol):
+    async def sync_on_startup(self) -> bool: ...
+
+    async def step(self) -> bool: ...
+
+
+class CompositeWorker:
+    """Runs multiple startup-and-tick workers under a single scheduler loop."""
+
+    def __init__(self, scheduler: Scheduler, workers: Sequence[_SyncWorker]) -> None:
+        self._scheduler = scheduler
+        self._workers = tuple(workers)
+
+    async def sync_on_startup(self) -> bool:
+        synced = False
+        for worker in self._workers:
+            synced = await worker.sync_on_startup() or synced
+        return synced
+
+    async def step(self) -> bool:
+        synced = False
+        for worker in self._workers:
+            synced = await worker.step() or synced
+        return synced
+
+    async def run_forever(self) -> None:
+        await self.sync_on_startup()
+        while True:
+            await self._scheduler.tick()
+            await self.step()
 
 
 class IntervalScheduler(Scheduler):
@@ -120,9 +153,15 @@ async def main() -> None:
 
     worker_task: asyncio.Task[None] | None = None
     try:
+        twelvedata_api_key = environ.get("TWELVEDATA_API_KEY", "")
         refresh_provider = MarketFallbackQuoteProvider(
             http_client,
-            environ.get("TWELVEDATA_API_KEY", ""),
+            twelvedata_api_key,
+            clock,
+        )
+        history_provider = FiatHistoryProvider(
+            http_client,
+            twelvedata_api_key,
             clock,
         )
         currencyapi = CurrencyApiQuoteProvider(
@@ -134,7 +173,7 @@ async def main() -> None:
 
         adapters = Adapters(
             quote_provider=refresh_provider,
-            history_provider=unconfigured,
+            history_provider=history_provider,
             open_uow=build_open_uow(session_factory),
             scheduler=IntervalScheduler(30.0),
             messenger=unconfigured,
@@ -149,13 +188,25 @@ async def main() -> None:
                 session_factory, services.market.rates, dynamics_service=services.dynamics,
                 conversion_service=services.market.conversion,
             ),
-            build_worker=lambda _services, deps: FiatCacheSyncWorker(
-                currencyapi,
-                deps.open_uow,
-                deps.clock,
+            build_worker=lambda _services, deps: CompositeWorker(
                 deps.scheduler,
-                load_pairs,
-                update_time_utc=update_time_utc,
+                [
+                    FiatCacheSyncWorker(
+                        currencyapi,
+                        deps.open_uow,
+                        deps.clock,
+                        deps.scheduler,
+                        load_pairs,
+                        update_time_utc=update_time_utc,
+                    ),
+                    FiatHistorySyncWorker(
+                        deps.history_provider,
+                        deps.open_uow,
+                        deps.clock,
+                        deps.scheduler,
+                        load_pairs,
+                    ),
+                ],
             ),
         )
         worker_task = asyncio.create_task(app.worker.run_forever())

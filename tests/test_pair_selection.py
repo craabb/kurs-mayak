@@ -378,7 +378,7 @@ def dynamics_quote(pair_id, price, quoted_at):
 @pytest.mark.parametrize(
     "kind,base,quote,days,last_price,change,percent,direction",
     [
-        ("fiat", "EUR", "RUB", 1, "110.12345678", "+10.12345678", "+10.123457", "рост"),
+        ("fiat", "EUR", "RUB", 1, "110.12345678", "+10.12", "+10.12", "рост"),
         ("crypto", "BTC", "USD", 7, "95", "-5", "-5", "снижение"),
         ("crypto", "ETH", "EUR", 30, "100", "0", "0", "без изменений"),
     ],

@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from uuid import UUID
 
 from aiogram import F, Router
@@ -24,6 +24,8 @@ PERIODS: dict[str, tuple[HistoryDays, str]] = {
 }
 DIRECTIONS = {"up": "рост", "down": "снижение", "unchanged": "без изменений"}
 NAVIGATION = [("Назад", BACK), ("Главное меню", HOME)]
+MAX_FRACTION_DIGITS = 8
+MIN_DISPLAY_THRESHOLD = Decimal("0.00000001")
 
 
 def _heading(session: DialogSession) -> str:
@@ -39,14 +41,66 @@ def period_screen(
     )
 
 
-def _format_value(value: Decimal, *, signed: bool = False, spec: str = "f") -> str:
+def _first_8_frac_digits(abs_value: Decimal) -> str:
+    text = format(abs_value, "f")
+    if "." not in text:
+        return "0" * MAX_FRACTION_DIGITS
+    frac = text.split(".", 1)[1]
+    return (frac + "0" * MAX_FRACTION_DIGITS)[:MAX_FRACTION_DIGITS]
+
+
+def _single_value_scale(abs_value: Decimal) -> int:
+    frac = _first_8_frac_digits(abs_value)
+    nonzero = [idx for idx, digit in enumerate(frac, start=1) if digit != "0"]
+    return nonzero[1] if len(nonzero) >= 2 else MAX_FRACTION_DIGITS
+
+
+def _minmax_scale(minimum: Decimal, maximum: Decimal) -> int | None:
+    if minimum == maximum:
+        return None
+    f_min = _first_8_frac_digits(abs(minimum))
+    f_max = _first_8_frac_digits(abs(maximum))
+    diff = [
+        idx
+        for idx, (d_min, d_max) in enumerate(zip(f_min, f_max), start=1)
+        if d_min != d_max
+    ]
+    if len(diff) >= 2:
+        return diff[1]
+    if not diff and (abs(minimum) // 1) != (abs(maximum) // 1):
+        return None
+    return MAX_FRACTION_DIGITS
+
+
+def _format_decimal(
+    value: Decimal, *, signed: bool = False, decimals: int | None = None
+) -> str:
     if value == 0:
         return "0"
-    sign = "+" if signed and value > 0 else ""
-    text = format(value, spec)
-    if "." in text and "e" not in text:
+    sign = "-" if value < 0 else ("+" if signed else "")
+    abs_value = abs(value)
+    if abs_value < MIN_DISPLAY_THRESHOLD:
+        return f"{sign}Менее 0.00000001"
+    scale = _single_value_scale(abs_value) if decimals is None else decimals
+    rounded = abs_value.quantize(Decimal(1).scaleb(-scale), rounding=ROUND_HALF_UP)
+    text = format(rounded, "f")
+    if "." in text:
         text = text.rstrip("0").rstrip(".")
     return sign + text
+
+
+def format_dynamics_value(value: Decimal, *, signed: bool = False) -> str:
+    """Форматирует число динамики с округлением до первых двух ненулевых знаков после точки."""
+    return _format_decimal(value, signed=signed)
+
+
+def format_dynamics_minmax(minimum: Decimal, maximum: Decimal) -> tuple[str, str]:
+    """Форматирует минимум и максимум до первых двух различающихся знаков после точки."""
+    scale = _minmax_scale(minimum, maximum)
+    return (
+        _format_decimal(minimum, decimals=scale),
+        _format_decimal(maximum, decimals=scale),
+    )
 
 
 def _format_time(value: datetime) -> str:
@@ -58,14 +112,15 @@ def _result_screen(
     session: DialogSession, result: DynamicsResult, period_label: str
 ) -> tuple[str, InlineKeyboardMarkup]:
     currency = session.payload["quote_code"]
+    min_text, max_text = format_dynamics_minmax(result.minimum, result.maximum)
     text = (
         f"{_heading(session)}\n"
         f"Период анализа: {period_label}\n\n"
-        f"Изменение (Δ): {_format_value(result.absolute_change, signed=True)} {currency}\n"
-        f"Изменение (Δ%): {_format_value(result.percent_change, signed=True, spec='.8g')}%\n"
+        f"Изменение (Δ): {format_dynamics_value(result.absolute_change, signed=True)} {currency}\n"
+        f"Изменение (Δ%): {format_dynamics_value(result.percent_change, signed=True)}%\n"
         f"Направление: {DIRECTIONS[result.direction]}\n"
-        f"Минимум: {_format_value(result.minimum)} {currency}\n"
-        f"Максимум: {_format_value(result.maximum)} {currency}\n\n"
+        f"Минимум: {min_text} {currency}\n"
+        f"Максимум: {max_text} {currency}\n\n"
         f"Фактическое начало: {_format_time(result.period_start)}\n"
         f"Фактический конец: {_format_time(result.period_end)}"
     )

@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 from application import MarketServices
 from contracts import AppError, AssetPair, ConversionDirection, ConversionResult, ErrorCode, Quote
 from conversion import DecimalConversionService
-from ports import Clock, OpenUnitOfWork, QuoteProvider, Scheduler
+from ports import Clock, HistoryProvider, OpenUnitOfWork, QuoteProvider, Scheduler
 from services import ConversionService, RateService
 
 logger = logging.getLogger(__name__)
@@ -250,6 +250,292 @@ class FiatCacheSyncWorker:
         )
         self._advance_cycle(now)
         return True
+
+    async def run_forever(self) -> None:
+        await self.sync_on_startup()
+        while True:
+            await self._scheduler.tick()
+            await self.step()
+
+
+def _floor_hour(value: datetime) -> datetime:
+    utc = value.astimezone(UTC)
+    return utc.replace(minute=0, second=0, microsecond=0)
+
+
+def _split_fiat_groups(pairs: Sequence[AssetPair]) -> tuple[list[AssetPair], list[AssetPair]]:
+    bitstamp = [pair for pair in pairs if "RUB" not in (pair.base_code, pair.quote_code)]
+    rub = [pair for pair in pairs if "RUB" in (pair.base_code, pair.quote_code)]
+    return bitstamp, rub
+
+
+class FiatHistorySyncWorker:
+    """Syncs closed hourly fiat series (up to 30 days) into PostgreSQL."""
+
+    def __init__(
+        self,
+        history_provider: HistoryProvider,
+        open_uow: OpenUnitOfWork,
+        clock: Clock,
+        scheduler: Scheduler,
+        load_fiat_pairs: Callable[[], Awaitable[Sequence[AssetPair]]],
+        *,
+        history_days: int = 30,
+        retry_cooldown: timedelta = timedelta(minutes=5),
+    ) -> None:
+        if history_days <= 0:
+            raise ValueError("history_days должен быть положительным")
+        self._history_provider = history_provider
+        self._open_uow = open_uow
+        self._clock = clock
+        self._scheduler = scheduler
+        self._load_fiat_pairs = load_fiat_pairs
+        self._history_days = history_days
+        self._retry_cooldown = retry_cooldown
+        self._synced_hour: dict[str, datetime | None] = {"bitstamp": None, "rub": None}
+        self._retry_after: dict[str, datetime | None] = {"bitstamp": None, "rub": None}
+
+    async def _fetch_series(
+        self, pairs: Sequence[AssetPair], start: datetime, end: datetime
+    ) -> list[Quote]:
+        batch_loader = getattr(self._history_provider, "get_series_batch", None)
+        if callable(batch_loader):
+            return list(await batch_loader(pairs, start, end))
+        quotes: list[Quote] = []
+        for pair in pairs:
+            quotes.extend(await self._history_provider.get_series(pair, start, end))
+        return quotes
+
+    async def _save_hourly(self, quotes: Sequence[Quote]) -> None:
+        if not quotes:
+            return
+        async with self._open_uow() as uow:
+            await uow.quotes.save(quotes, kind="hour")
+            await uow.commit()
+
+    def _mark_retry(self, group: str, now: datetime, exc: AppError) -> None:
+        delay = getattr(exc, "retry_after_seconds", None)
+        cooldown = (
+            timedelta(seconds=float(delay))
+            if isinstance(delay, (int, float)) and delay > 0
+            else self._retry_cooldown
+        )
+        self._retry_after[group] = now + cooldown
+
+    def _mark_synced(self, group: str, current_hour: datetime) -> None:
+        self._synced_hour[group] = current_hour
+        self._retry_after[group] = None
+
+    async def _sync_group(
+        self,
+        group: str,
+        pairs: Sequence[AssetPair],
+        start: datetime,
+        current_hour: datetime,
+        now: datetime,
+        operation: str,
+    ) -> bool:
+        try:
+            quotes = await self._fetch_series(pairs, start, current_hour)
+        except AppError as exc:
+            logger.warning(
+                "fiat history sync failed",
+                extra={
+                    "operation": operation,
+                    "group": group,
+                    "code": exc.code.value,
+                    "correlation_id": str(exc.correlation_id),
+                },
+            )
+            self._mark_retry(group, now, exc)
+            return False
+
+        await self._save_hourly(quotes)
+        self._mark_synced(group, current_hour)
+        logger.info(
+            "fiat history synchronized",
+            extra={
+                "operation": operation,
+                "group": group,
+                "count": len(quotes),
+            },
+        )
+        return True
+
+    async def _sync_ranges(
+        self,
+        bitstamp_pairs: Sequence[AssetPair],
+        bitstamp_start: datetime | None,
+        rub_pairs: Sequence[AssetPair],
+        rub_start: datetime | None,
+        current_hour: datetime,
+        now: datetime,
+        operation: str,
+    ) -> bool:
+        if (
+            bitstamp_pairs
+            and rub_pairs
+            and bitstamp_start is not None
+            and rub_start is not None
+            and bitstamp_start == rub_start
+        ):
+            try:
+                quotes = await self._fetch_series(
+                    [*bitstamp_pairs, *rub_pairs], bitstamp_start, current_hour
+                )
+            except AppError as exc:
+                logger.warning(
+                    "combined fiat history sync failed; falling back to bitstamp",
+                    extra={
+                        "operation": operation,
+                        "code": exc.code.value,
+                        "correlation_id": str(exc.correlation_id),
+                    },
+                )
+                self._mark_retry("rub", now, exc)
+                return await self._sync_group(
+                    "bitstamp", bitstamp_pairs, bitstamp_start, current_hour, now, operation
+                )
+
+            await self._save_hourly(quotes)
+            self._mark_synced("bitstamp", current_hour)
+            self._mark_synced("rub", current_hour)
+            logger.info(
+                "fiat history synchronized",
+                extra={
+                    "operation": operation,
+                    "group": "all",
+                    "count": len(quotes),
+                },
+            )
+            return True
+
+        synced = False
+        if bitstamp_pairs and bitstamp_start is not None:
+            synced = (
+                await self._sync_group(
+                    "bitstamp", bitstamp_pairs, bitstamp_start, current_hour, now, operation
+                )
+                or synced
+            )
+        if rub_pairs and rub_start is not None:
+            synced = (
+                await self._sync_group(
+                    "rub", rub_pairs, rub_start, current_hour, now, operation
+                )
+                or synced
+            )
+        return synced
+
+    async def _group_start_from_db(
+        self,
+        pairs: Sequence[AssetPair],
+        window_start: datetime,
+        current_hour: datetime,
+    ) -> datetime | None:
+        if not pairs:
+            return None
+        async with self._open_uow() as uow:
+            series_list = [
+                await uow.quotes.get_series(pair.id, window_start, current_hour, kind="hour")
+                for pair in pairs
+            ]
+        if any(not series for series in series_list):
+            return window_start
+        earliest = max(
+            min(point.quoted_at.astimezone(UTC) for point in series)
+            for series in series_list
+        )
+        if earliest > window_start + timedelta(days=3):
+            return window_start
+        latest = min(
+            max(point.quoted_at.astimezone(UTC) for point in series)
+            for series in series_list
+        )
+        if latest < current_hour:
+            return latest
+        return None
+
+    async def sync_on_startup(self) -> bool:
+        """Backfill missing hourly fiat history (up to 30 days) on startup."""
+        now = self._clock.now().astimezone(UTC)
+        current_hour = _floor_hour(now)
+        window_start = current_hour - timedelta(days=self._history_days)
+        fiat_pairs = [pair for pair in await self._load_fiat_pairs() if pair.kind == "fiat"]
+        if not fiat_pairs:
+            return False
+
+        bitstamp_pairs, rub_pairs = _split_fiat_groups(fiat_pairs)
+        bitstamp_start = await self._group_start_from_db(
+            bitstamp_pairs, window_start, current_hour
+        )
+        rub_start = await self._group_start_from_db(rub_pairs, window_start, current_hour)
+
+        if bitstamp_pairs and bitstamp_start is None:
+            self._mark_synced("bitstamp", current_hour)
+        if rub_pairs and rub_start is None:
+            self._mark_synced("rub", current_hour)
+        if bitstamp_start is None and rub_start is None:
+            return False
+
+        return await self._sync_ranges(
+            bitstamp_pairs,
+            bitstamp_start,
+            rub_pairs,
+            rub_start,
+            current_hour,
+            now,
+            "fiat_history.startup",
+        )
+
+    def _due_start(
+        self,
+        group: str,
+        pairs: Sequence[AssetPair],
+        window_start: datetime,
+        current_hour: datetime,
+        now: datetime,
+    ) -> datetime | None:
+        if not pairs:
+            return None
+        synced_hour = self._synced_hour[group]
+        if synced_hour is not None and synced_hour >= current_hour:
+            return None
+        retry_at = self._retry_after[group]
+        if retry_at is not None and now < retry_at:
+            return None
+        return synced_hour if synced_hour is not None else window_start
+
+    async def step(self) -> bool:
+        """Sync newly closed hourly candles once per closed UTC hour."""
+        now = self._clock.now().astimezone(UTC)
+        current_hour = _floor_hour(now)
+        window_start = current_hour - timedelta(days=self._history_days)
+
+        bitstamp_due = self._synced_hour["bitstamp"] is None or self._synced_hour["bitstamp"] < current_hour
+        rub_due = self._synced_hour["rub"] is None or self._synced_hour["rub"] < current_hour
+        if not bitstamp_due and not rub_due:
+            return False
+
+        fiat_pairs = [pair for pair in await self._load_fiat_pairs() if pair.kind == "fiat"]
+        if not fiat_pairs:
+            return False
+
+        bitstamp_pairs, rub_pairs = _split_fiat_groups(fiat_pairs)
+        bitstamp_start = self._due_start("bitstamp", bitstamp_pairs, window_start, current_hour, now)
+        rub_start = self._due_start("rub", rub_pairs, window_start, current_hour, now)
+        if bitstamp_start is None and rub_start is None:
+            return False
+
+        return await self._sync_ranges(
+            bitstamp_pairs,
+            bitstamp_start,
+            rub_pairs,
+            rub_start,
+            current_hour,
+            now,
+            "fiat_history.hourly",
+        )
 
     async def run_forever(self) -> None:
         await self.sync_on_startup()
