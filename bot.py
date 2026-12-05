@@ -10,6 +10,7 @@ from aiogram import Bot, Dispatcher
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from alert_evaluator import ThresholdAlertEvaluator
 from alerts import AlertManagementService
 from application import Adapters, UtcClock, build_application
 from contracts import DialogSession
@@ -20,6 +21,7 @@ from infrastructure.db.unit_of_work import build_open_uow
 from infrastructure.providers.currencyapi import DEFAULT_BASE_URL, CurrencyApiQuoteProvider
 from infrastructure.providers.fiat_history import FiatHistoryProvider
 from infrastructure.providers.market_fallbacks import MarketFallbackQuoteProvider
+from jobs import AlertChecker, QuoteCollector
 from market import DEFAULT_UPDATE_TIME_UTC, FiatCacheSyncWorker, FiatHistorySyncWorker, build_market
 from ports import IdGenerator, Scheduler, SessionRepository
 from services import ConversionService, DynamicsService, RateService
@@ -238,6 +240,20 @@ async def main() -> None:
                         deps.scheduler,
                         load_pairs,
                         include_crypto=True,
+                    ),
+                    QuoteCollector(
+                        deps.quote_provider,
+                        deps.open_uow,
+                        deps.clock,
+                        deps.scheduler,
+                        load_pairs,
+                    ),
+                    AlertChecker(
+                        deps.open_uow,
+                        ThresholdAlertEvaluator(deps.clock, deps.ids),
+                        deps.clock,
+                        deps.scheduler,
+                        load_pairs,
                     ),
                 ],
             ),

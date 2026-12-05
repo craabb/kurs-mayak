@@ -147,5 +147,6 @@ class PostgresAlertRepository:
             select(AlertModel)
             .where(AlertModel.id == alert_id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         return self._to_contract(row) if row is not None else None

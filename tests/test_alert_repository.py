@@ -10,6 +10,7 @@ from sqlalchemy.dialects import postgresql
 from contracts import Alert, AppError, ErrorCode
 from infrastructure.db.alert_repository import PostgresAlertRepository
 from infrastructure.db.models import AlertModel
+from infrastructure.db.session_repository import PostgresSessionRepository
 
 USER_ID = UUID("00000000-0000-0000-0000-000000000001")
 PAIR_ID = UUID("00000000-0000-0000-0000-000000000002")
@@ -90,6 +91,16 @@ async def test_lock_for_update_uses_with_for_update() -> None:
     await repo.lock_for_update(ALERT_ID)
     sql = str(session.scalar.await_args.args[0].compile(dialect=postgresql.dialect()))
     assert "FOR UPDATE" in sql
+
+
+@pytest.mark.asyncio
+async def test_session_repository_get_chat_id_queries_users_by_id() -> None:
+    session = AsyncMock()
+    session.scalar = AsyncMock(return_value=987654)
+    repo = PostgresSessionRepository(session)
+    assert await repo.get_chat_id(USER_ID) == 987654
+    sql = str(session.scalar.await_args.args[0].compile(dialect=postgresql.dialect()))
+    assert "users.chat_id" in sql and "users.id" in sql
 
 
 def test_alert_model_columns_match_hld_6_1() -> None:
