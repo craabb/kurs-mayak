@@ -88,6 +88,8 @@ class OutboxRepository(Protocol):
 
 
 class SessionRepository(Protocol):
+    async def get_chat_id(self, user_id: UUID) -> int | None: ...
+
     async def get(self, user_id: UUID) -> DialogSession | None: ...
 
     async def save(

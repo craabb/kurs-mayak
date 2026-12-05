@@ -31,6 +31,11 @@ class PostgresSessionRepository:
             .with_for_update()
         )
 
+    async def get_chat_id(self, user_id: UUID) -> int | None:
+        return await self._session.scalar(
+            select(UserModel.chat_id).where(UserModel.id == user_id)
+        )
+
     async def get(self, user_id: UUID) -> DialogSession | None:
         row = await self._session.get(DialogSessionModel, user_id)
         if row is None:
