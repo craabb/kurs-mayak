@@ -35,7 +35,8 @@ QUOTE = "pair:quote"
 
 FIXED_KINDS = {"rate": "fiat", "crypto": "crypto"}
 KIND_NAMES = {"fiat": "Валюты", "crypto": "Криптовалюта"}
-DYNAMICS_KIND_NAMES = {"fiat": "Валютная", "crypto": "Криптовалютная"}
+PAIR_KIND_NAMES = {"fiat": "Валютная", "crypto": "Криптовалютная"}
+NEW_ALERT = "a:new"
 
 SAME_ASSETS = "Нельзя выбрать одинаковые валюты. Выберите другую валюту."
 UNSUPPORTED_ASSET = "Актив или пара не поддерживается. Выберите значение из списка."
@@ -66,7 +67,7 @@ def selection_screen(
 
     if session.state == KIND:
         title = "Выберите тип пары"
-        kind_names = DYNAMICS_KIND_NAMES if section == "dyn" else KIND_NAMES
+        kind_names = PAIR_KIND_NAMES if section in ("dyn", "alerts") else KIND_NAMES
         buttons = [
             (name, f"k:{kind}")
             for kind, name in kind_names.items()
@@ -218,7 +219,7 @@ def create_pair_selection_router(
 
     @router.callback_query(
         F.data.regexp(
-            r"^(?:m:(?:rate|crypto|dyn|alerts)(?::|$)|[kbq]:|n:)"
+            r"^(?:m:(?:rate|crypto|dyn|alerts)(?::|$)|a:new:|[kbq]:|n:)"
         )
     )
     async def select_pair(query: CallbackQuery) -> None:
@@ -258,6 +259,8 @@ def create_pair_selection_router(
                     and route[2:] in SECTIONS
                 ):
                     updated = begin_selection(current, route[2:])
+                elif route == NEW_ALERT and current.state == "alerts" and not choosing:
+                    updated = begin_selection(current, "alerts")
                 elif choosing:
                     updated = advance_selection(current, route, pairs)
                 else:

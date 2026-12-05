@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, create_autospec
 from uuid import UUID
 
@@ -128,8 +129,7 @@ async def test_every_section_selects_catalogue_pair(scenario, section) -> None:
     calls = await scenario.click(f"m:{section}")
     if section in ("dyn", "alerts"):
         assert scenario.current.state == KIND
-        kinds = ["Валютная", "Криптовалютная"] if section == "dyn" else ["Валюты", "Криптовалюта"]
-        assert choices(calls) == [*kinds, "Назад", "Главное меню"]
+        assert choices(calls) == ["Валютная", "Криптовалютная", "Назад", "Главное меню"]
         calls = await scenario.click("k:crypto")
     assert scenario.current.state == BASE
     base = "RUB" if section == "rate" else "BTC"
@@ -298,7 +298,13 @@ def application_dispatcher(scenario, monkeypatch):
 
     @asynccontextmanager
     async def transaction():
-        yield object()
+        before = scenario.dialogs.sessions.copy()
+        try:
+            yield SimpleNamespace(connection=AsyncMock())
+        except AppError:
+            scenario.dialogs.sessions.clear()
+            scenario.dialogs.sessions.update(before)
+            raise
 
     class SessionFactory:
         def __call__(self):
@@ -320,8 +326,10 @@ def application_dispatcher(scenario, monkeypatch):
     catalogue = AsyncMock(return_value=scenario.pairs)
     monkeypatch.setattr(entrypoint, "list_enabled_pairs", catalogue)
 
-    def configure(*, dynamics_service=None):
-        scenario.dispatcher = create_dispatcher(SessionFactory(), dynamics_service=dynamics_service)
+    def configure(*, dynamics_service=None, alert_ids=None):
+        scenario.dispatcher = create_dispatcher(
+            SessionFactory(), dynamics_service=dynamics_service, alert_ids=alert_ids
+        )
         return catalogue
 
     return configure
