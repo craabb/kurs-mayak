@@ -1,5 +1,6 @@
 from collections.abc import Sequence
 from typing import cast
+from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -7,6 +8,16 @@ from sqlalchemy.orm import aliased
 
 from contracts import AssetPair, PairKind
 from infrastructure.db.models import AssetModel, PairModel
+
+
+async def list_pairs_by_id(session: AsyncSession, ids: Sequence[UUID]) -> Sequence[AssetPair]:
+    if not ids:
+        return []
+    rows = (await session.scalars(select(PairModel).where(PairModel.id.in_(ids)))).all()
+    return [
+        AssetPair(row.id, row.base_code, row.quote_code, cast(PairKind, row.kind))
+        for row in rows
+    ]
 
 
 async def list_enabled_pairs(session: AsyncSession) -> Sequence[AssetPair]:
