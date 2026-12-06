@@ -1,12 +1,16 @@
 import asyncio
+import logging
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, time as dt_time
 from os import environ
 from typing import Any, Protocol
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from aiogram import Bot, Dispatcher
+from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter, TelegramServerError
+from aiohttp import web
+from sqlalchemy import text
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -23,6 +27,8 @@ from infrastructure.providers.fiat_history import FiatHistoryProvider
 from infrastructure.providers.market_fallbacks import MarketFallbackQuoteProvider
 from jobs import AlertChecker, QuoteCollector
 from market import DEFAULT_UPDATE_TIME_UTC, FiatCacheSyncWorker, FiatHistorySyncWorker, build_market
+from monitoring import Monitoring, configure_logging
+from monitored_adapters import ObservedQuoteProvider
 from ports import IdGenerator, Scheduler, SessionRepository
 from services import ConversionService, DynamicsService, RateService
 from telegram_alerts import ALERTS, alert_setup_screen, create_alert_router
@@ -99,6 +105,7 @@ def create_dispatcher(
     conversion_service: ConversionService | None = None,
     *,
     alert_ids: IdGenerator | None = None,
+    monitoring: Monitoring | None = None,
 ) -> Dispatcher:
     @asynccontextmanager
     async def open_user_transaction(
@@ -148,6 +155,11 @@ def create_dispatcher(
         return None
 
     dispatcher = Dispatcher()
+    if monitoring is not None:
+        @dispatcher.update.outer_middleware()
+        async def monitor_update(handler, event, data):
+            async with monitoring.operation("telegram_update"):
+                return await handler(event, data)
     if rate_service is not None and conversion_service is not None:
         dispatcher.include_router(
             create_conversion_router(open_dialog, rate_service, conversion_service)
@@ -168,6 +180,7 @@ def create_dispatcher(
 
 
 async def main() -> None:
+    configure_logging()
     token = environ["BOT_TOKEN"]
     database_url = environ["DATABASE_URL"]
     currencyapi_key = environ["CURRENCYAPI_KEY"]
@@ -184,8 +197,39 @@ async def main() -> None:
         async with session_factory() as session:
             return await list_enabled_pairs(session)
 
+    async def check_database():
+        async with engine.connect() as connection:
+            await connection.execute(text("SELECT 1 FROM dialog_sessions LIMIT 1"))
+
+    async def read_outbox():
+        async with engine.connect() as connection:
+            result = await connection.execute(text(
+                "SELECT status, count(*), "
+                "max(extract(epoch FROM now() - next_attempt_at)) "
+                "FILTER (WHERE next_attempt_at <= now()) "
+                "FROM notification_outbox "
+                "WHERE status IN ('pending', 'retry', 'sending', 'unknown', 'failed') "
+                "GROUP BY status"
+            ))
+            counts = {}
+            oldest_due = 0.0
+            for status, count, overdue in result:
+                counts[status] = count
+                if status in ("pending", "retry") and overdue is not None:
+                    oldest_due = max(oldest_due, float(overdue))
+            return counts, oldest_due
+
+    monitoring = Monitoring(check_database, read_outbox)
+    runner = web.AppRunner(monitoring.web_app(), access_log=None)
     worker_task: asyncio.Task[None] | None = None
     try:
+        async with monitoring.operation("bot_startup"):
+            await runner.setup()
+            site = web.TCPSite(
+                runner, environ.get("OPS_HOST", "127.0.0.1"),
+                int(environ.get("OPS_PORT", "8080")),
+            )
+            await site.start()
         twelvedata_api_key = environ.get("TWELVEDATA_API_KEY", "")
         refresh_provider = MarketFallbackQuoteProvider(
             http_client,
@@ -198,12 +242,12 @@ async def main() -> None:
             clock,
             include_crypto=True,
         )
-        currencyapi = CurrencyApiQuoteProvider(
+        currencyapi = ObservedQuoteProvider(CurrencyApiQuoteProvider(
             http_client,
             currencyapi_key,
             clock,
             base_url=currencyapi_base_url,
-        )
+        ), monitoring, source="currencyapi")
 
         adapters = Adapters(
             quote_provider=refresh_provider,
@@ -220,7 +264,7 @@ async def main() -> None:
             build_bot=lambda services, *_: create_dispatcher(
                 session_factory, services.market.rates, dynamics_service=services.dynamics,
                 conversion_service=services.market.conversion,
-                alert_ids=adapters.ids,
+                alert_ids=adapters.ids, monitoring=monitoring,
             ),
             build_worker=lambda _services, deps: CompositeWorker(
                 deps.scheduler,
@@ -257,18 +301,47 @@ async def main() -> None:
                     ),
                 ],
             ),
+            monitoring=monitoring,
         )
         worker_task = asyncio.create_task(app.worker.run_forever())
         async with Bot(token) as bot:
+            @bot.session.middleware()
+            async def monitor_telegram(make_request, bot, method):
+                async with monitoring.operation("telegram_api", dependency="telegram"):
+                    return await make_request(bot, method)
+
+            while True:
+                try:
+                    await bot.me()
+                except TelegramRetryAfter as error:
+                    await asyncio.sleep(error.retry_after)
+                except (TelegramNetworkError, TelegramServerError):
+                    await asyncio.sleep(5)
+                else:
+                    break
             await app.bot.start_polling(bot, close_bot_session=False)
     finally:
         if worker_task is not None:
             worker_task.cancel()
             with suppress(asyncio.CancelledError):
                 await worker_task
+        await runner.cleanup()
         await http_client.aclose()
         await engine.dispose()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
+    except Exception:
+        logging.getLogger("kurs_mayak.ops").error(
+            "",
+            extra={
+                "correlation_id": str(uuid4()),
+                "operation": "bot_run",
+                "code": "InternalError",
+            },
+        )
+        raise SystemExit("Bot stopped. See the structured operations log.") from None

@@ -62,3 +62,9 @@ python -m pytest -q
 ```
 
 The tests validate domain contracts, SQL generation and catalogue seed idempotency with mocked sessions. For end-to-end database verification, apply migrations to a disposable PostgreSQL database and perform insert/select tests against PostgreSQL 18.
+
+## Monitoring (OPS-01)
+
+The bot exposes internal endpoints on 127.0.0.1:8080 by default.
+Set OPS_HOST and OPS_PORT to change the bind address in a private deployment.
+Keep these endpoints off the public network.

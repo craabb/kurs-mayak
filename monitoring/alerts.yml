@@ -1,0 +1,57 @@
+groups:
+  - name: kurs-mayak
+    rules:
+      - record: mayak:available
+        expr: |
+          (up{job="kurs-mayak"} * on (job, instance) mayak_ready)
+          or on (job, instance) (up{job="kurs-mayak"} * 0)
+
+      - alert: MayakUnavailable
+        expr: mayak:available == 0
+        for: 1m
+        labels:
+          severity: critical
+
+      - alert: MayakScrapeTargetMissing
+        expr: absent(up{job="kurs-mayak"})
+        for: 1m
+        labels:
+          severity: critical
+
+      - alert: MayakDependencyDegraded
+        expr: mayak_dependency_up{job="kurs-mayak"} == 0
+        for: 1m
+        labels:
+          severity: warning
+
+      - alert: MayakSlowUpdates
+        expr: |
+          histogram_quantile(0.95, sum by (le, instance) (
+            rate(mayak_operation_seconds_bucket{job="kurs-mayak",operation="telegram_update"}[5m])
+          )) > 3
+        for: 5m
+        labels:
+          severity: warning
+
+      - alert: MayakStaleQuote
+        expr: mayak_quote_age_seconds{job="kurs-mayak"} > 300
+        for: 1m
+        labels:
+          severity: warning
+
+      - alert: MayakWorkerCheckDelayed
+        expr: mayak_seconds_since_check{job="kurs-mayak"} > 60
+        for: 30s
+        labels:
+          severity: warning
+
+      - alert: MayakOutboxDelayed
+        expr: mayak_outbox_oldest_due_seconds{job="kurs-mayak"} > 60
+        for: 1m
+        labels:
+          severity: warning
+
+      - alert: MayakOutboxDeliveryUnknown
+        expr: mayak_outbox_rows{job="kurs-mayak",status="unknown"} > 0
+        labels:
+          severity: warning
