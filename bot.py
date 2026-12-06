@@ -4,7 +4,7 @@ from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, time as dt_time
 from os import environ
-from typing import Any, Protocol
+from typing import Protocol
 from uuid import UUID, uuid4
 
 from aiogram import Bot, Dispatcher
@@ -37,13 +37,8 @@ from telegram_dynamics import DYNAMICS, create_dynamics_router, period_screen
 from telegram_menu import create_menu_router
 from telegram_pair_selection import create_pair_selection_router
 from telegram_rates import RATE_TITLES, create_rate_router, render_rate_for_session
-
-
-class _UnconfiguredPort:
-    """Placeholder for the delivery port."""
-
-    def __getattr__(self, name: str) -> Any:
-        raise NotImplementedError(f"Порт {name} ещё не подключён")
+from outbox_delivery import OutboxDeliveryWorker
+from telegram_delivery import TelegramMessenger
 
 
 class _SyncWorker(Protocol):
@@ -191,7 +186,6 @@ async def main() -> None:
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
     http_client = httpx.AsyncClient(timeout=15.0)
     clock = UtcClock()
-    unconfigured = _UnconfiguredPort()
 
     async def load_pairs():
         async with session_factory() as session:
@@ -249,62 +243,62 @@ async def main() -> None:
             base_url=currencyapi_base_url,
         ), monitoring, source="currencyapi")
 
-        adapters = Adapters(
-            quote_provider=refresh_provider,
-            history_provider=history_provider,
-            open_uow=build_open_uow(session_factory),
-            scheduler=IntervalScheduler(30.0),
-            messenger=unconfigured,
-            clock=clock,
-        )
-        app = build_application(
-            adapters,
-            build_market=build_market,
-            build_dynamics=lambda _provider, open_uow, clock: HourlyDynamicsService(open_uow, clock),
-            build_bot=lambda services, *_: create_dispatcher(
-                session_factory, services.market.rates, dynamics_service=services.dynamics,
-                conversion_service=services.market.conversion,
-                alert_ids=adapters.ids, monitoring=monitoring,
-            ),
-            build_worker=lambda _services, deps: CompositeWorker(
-                deps.scheduler,
-                [
-                    FiatCacheSyncWorker(
-                        currencyapi,
-                        deps.open_uow,
-                        deps.clock,
-                        deps.scheduler,
-                        load_pairs,
-                        update_time_utc=update_time_utc,
-                    ),
-                    FiatHistorySyncWorker(
-                        deps.history_provider,
-                        deps.open_uow,
-                        deps.clock,
-                        deps.scheduler,
-                        load_pairs,
-                        include_crypto=True,
-                    ),
-                    QuoteCollector(
-                        deps.quote_provider,
-                        deps.open_uow,
-                        deps.clock,
-                        deps.scheduler,
-                        load_pairs,
-                    ),
-                    AlertChecker(
-                        deps.open_uow,
-                        ThresholdAlertEvaluator(deps.clock, deps.ids),
-                        deps.clock,
-                        deps.scheduler,
-                        load_pairs,
-                    ),
-                ],
-            ),
-            monitoring=monitoring,
-        )
-        worker_task = asyncio.create_task(app.worker.run_forever())
         async with Bot(token) as bot:
+
+            adapters = Adapters(
+                quote_provider=refresh_provider,
+                history_provider=history_provider,
+                open_uow=build_open_uow(session_factory),
+                scheduler=IntervalScheduler(30.0),
+                messenger=TelegramMessenger(bot),
+                clock=clock,
+            )
+            app = build_application(
+                adapters,
+                build_market=build_market,
+                build_dynamics=lambda _provider, open_uow, clock: HourlyDynamicsService(open_uow, clock),
+                build_bot=lambda services, *_: create_dispatcher(
+                    session_factory, services.market.rates, dynamics_service=services.dynamics,
+                    conversion_service=services.market.conversion,
+                    alert_ids=adapters.ids, monitoring=monitoring,
+                ),
+                build_worker=lambda _services, deps: CompositeWorker(
+                    deps.scheduler,
+                    [
+                        FiatCacheSyncWorker(
+                            currencyapi,
+                            deps.open_uow,
+                            deps.clock,
+                            deps.scheduler,
+                            load_pairs,
+                            update_time_utc=update_time_utc,
+                        ),
+                        FiatHistorySyncWorker(
+                            deps.history_provider,
+                            deps.open_uow,
+                            deps.clock,
+                            deps.scheduler,
+                            load_pairs,
+                            include_crypto=True,
+                        ),
+                        QuoteCollector(
+                            deps.quote_provider,
+                            deps.open_uow,
+                            deps.clock,
+                            deps.scheduler,
+                            load_pairs,
+                        ),
+                        AlertChecker(
+                            deps.open_uow,
+                            ThresholdAlertEvaluator(deps.clock, deps.ids),
+                            deps.clock,
+                            deps.scheduler,
+                            load_pairs,
+                        ),
+                    ],
+                ),
+                monitoring=monitoring,
+            )
             @bot.session.middleware()
             async def monitor_telegram(make_request, bot, method):
                 async with monitoring.operation("telegram_api", dependency="telegram"):
@@ -319,7 +313,19 @@ async def main() -> None:
                     await asyncio.sleep(5)
                 else:
                     break
-            await app.bot.start_polling(bot, close_bot_session=False)
+            delivery = OutboxDeliveryWorker(
+                adapters.open_uow,
+                adapters.messenger,
+                adapters.clock,
+                IntervalScheduler(1.0),
+            )
+            async with asyncio.TaskGroup() as tasks:
+                delivery_task = tasks.create_task(delivery.run_forever())
+                worker_task = asyncio.create_task(app.worker.run_forever())
+                try:
+                    await app.bot.start_polling(bot, close_bot_session=False)
+                finally:
+                    delivery_task.cancel()
     finally:
         if worker_task is not None:
             worker_task.cancel()

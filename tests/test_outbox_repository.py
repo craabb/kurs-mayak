@@ -1,7 +1,7 @@
 
 """Модульные тесты OutboxRepository (стиль DB-02)."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID
 
@@ -66,7 +66,9 @@ async def test_lease_transitions_to_sending() -> None:
 
     repo = PostgresOutboxRepository(session)
 
-    assert await repo.lease(EVENT_ID, until=T0) is True
+    assert await repo.lease(
+        EVENT_ID, now=T0, until=T0 + timedelta(seconds=30), expected_attempts=0,
+    ) is True
 
     compiled = session.execute.await_args.args[0].compile(
         dialect=postgresql.dialect()
