@@ -1,5 +1,6 @@
 from datetime import UTC
 from decimal import Decimal
+from aiohttp import ClientConnectorError
 
 from aiogram import Bot
 from aiogram.exceptions import (
@@ -13,6 +14,7 @@ from aiogram.exceptions import (
     TelegramNotFound,
     TelegramRetryAfter,
     TelegramUnauthorizedError,
+    TelegramNetworkError,
 )
 
 from contracts import TriggerEvent
@@ -53,6 +55,11 @@ class TelegramMessenger:
             TelegramMigrateToChat, TelegramEntityTooLarge,
         ) as exc:
             raise DeliveryFailed(type(exc).__name__) from None
+        except TelegramNetworkError as exc:
+            cause = getattr(exc, "original", None) or exc.__cause__ or exc.__context__
+            if isinstance(cause, ClientConnectorError):
+                raise DeliveryRetry(5, code="TelegramConnectFailed") from None
+            raise DeliveryUncertain(type(exc).__name__) from None
         except (TelegramAPIError, ClientDecodeError, TimeoutError) as exc:
             raise DeliveryUncertain(type(exc).__name__) from None
 

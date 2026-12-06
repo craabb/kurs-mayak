@@ -72,7 +72,7 @@ class OutboxRepository(Protocol):
     async def expire_leases(self, now: datetime) -> None: ...
 
     async def mark_attempt_started(
-        self, event_id: UUID, *, attempt: int, started_at: datetime
+        self, event_id: UUID, *, attempt: int, lease_until: datetime, started_at: datetime
     ) -> bool: ...
 
     async def finish_delivery(
@@ -82,6 +82,7 @@ class OutboxRepository(Protocol):
             attempt: int,
             status: OutboxStatus,
             finished_at: datetime,
+            lease_until: datetime,
             attempted_at: datetime | None,
             next_attempt_at: datetime | None = None,
             message_id: int | None = None,
@@ -146,8 +147,8 @@ class DeliveryFailed(Exception):
     """Адаптер установил, что сообщение не отправлено."""
 
 class DeliveryRetry(DeliveryFailed):
-    def __init__(self, retry_after: int) -> None:
-        super().__init__("TelegramRetryAfter")
+    def __init__(self, retry_after: int, *, code: str = "TelegramRetryAfter") -> None:
+        super().__init__(code)
         self.retry_after = retry_after
 
 class DeliveryUncertain(Exception):

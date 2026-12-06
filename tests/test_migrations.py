@@ -11,12 +11,14 @@ def test_migration_history_is_catalog_then_quotes_then_alerts_and_outbox() -> No
 
     revisions = list(scripts.walk_revisions())
     assert [revision.revision for revision in revisions] == [
+        "0005_outbox_attempt_started",
         "0004_outbox_first_attempt",
         "0003_alerts_and_outbox",
         "0002_quotes_storage",
         "0001_catalog_and_sessions",
     ]
     assert [r.down_revision for r in revisions] == [
+        "0004_outbox_first_attempt",
         "0003_alerts_and_outbox",
         "0002_quotes_storage",
         "0001_catalog_and_sessions",
@@ -28,5 +30,6 @@ def test_migration_history_is_catalog_then_quotes_then_alerts_and_outbox() -> No
         "0001_catalog_and_sessions.py",
         "0002_quotes_storage.py",
         "0003_alerts_and_outbox.py",
-        "0004_outbox_first_attempt.py"
+        "0004_outbox_first_attempt.py",
+        "0005_outbox_attempt_started.py"
     }

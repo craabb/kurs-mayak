@@ -101,7 +101,7 @@ class OutboxDeliveryWorker:
             started_at = self._clock.now()
             async with self._open_uow() as uow:
                 if not await uow.outbox.mark_attempt_started(
-                        row.id, attempt=attempt, started_at=started_at,
+                        row.id, attempt=attempt, lease_until=until, started_at=started_at,
                 ):
                     return
                 await uow.commit()
@@ -126,7 +126,7 @@ class OutboxDeliveryWorker:
                     message_id = await self._messenger.send_alert(event)
                 status = "sent"
             except DeliveryRetry as exc:
-                error = "TelegramRetryAfter"
+                error = str(exc)
                 if attempt < MAX_ATTEMPTS:
                     status = "retry"
                     next_attempt_at = self._clock.now() + timedelta(
@@ -142,6 +142,7 @@ class OutboxDeliveryWorker:
             saved_status = await uow.outbox.finish_delivery(
                 row.id,
                 attempt=attempt,
+                lease_until=until,
                 status=status,
                 finished_at=self._clock.now(),
                 attempted_at=started_at,

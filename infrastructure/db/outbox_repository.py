@@ -91,18 +91,35 @@ class PostgresOutboxRepository:
                 or_(row.next_attempt_at.is_(None), row.next_attempt_at <= now),
                 row.attempts == expected_attempts,
             )
-            .values(status="sending", lease_until=until, attempts=row.attempts + 1)
+            .values(
+                status="sending",
+                lease_until=until,
+                attempts=row.attempts + 1,
+                attempt_started_at=None,
+            )
         )
         return result.rowcount == 1
 
     async def expire_leases(self, now: datetime) -> None:
         row = NotificationOutboxModel
+        expired = (
+            row.status == "sending",
+            or_(row.lease_until.is_(None), row.lease_until <= now),
+        )
         await self._session.execute(
             update(row)
-            .where(
-                row.status == "sending",
-                or_(row.lease_until.is_(None), row.lease_until <= now),
+            .where(*expired, row.attempt_started_at.is_(None))
+            .values(
+                status="retry",
+                attempts=func.greatest(row.attempts - 1, 0),
+                lease_until=None,
+                next_attempt_at=now,
+                last_error_code="LeaseExpiredBeforeSend",
             )
+        )
+        await self._session.execute(
+            update(row)
+            .where(*expired, row.attempt_started_at.is_not(None))
             .values(
                 status="unknown",
                 lease_until=None,
@@ -112,7 +129,7 @@ class PostgresOutboxRepository:
         )
 
     async def mark_attempt_started(
-        self, event_id: UUID, *, attempt: int, started_at: datetime
+            self, event_id: UUID, *, attempt: int, lease_until: datetime, started_at: datetime
     ) -> bool:
         row = NotificationOutboxModel
         result = await self._session.execute(
@@ -121,9 +138,14 @@ class PostgresOutboxRepository:
                 row.id == event_id,
                 row.status == "sending",
                 row.attempts == attempt,
+                row.lease_until == lease_until,
                 row.lease_until > started_at,
+                row.attempt_started_at.is_(None),
             )
-            .values(first_attempt_at=func.coalesce(row.first_attempt_at, started_at))
+            .values(
+                attempt_started_at=started_at,
+                first_attempt_at=func.coalesce(row.first_attempt_at, started_at),
+            )
         )
         return result.rowcount == 1
 
@@ -132,6 +154,7 @@ class PostgresOutboxRepository:
             event_id: UUID,
             *,
             attempt: int,
+            lease_until: datetime,
             status: OutboxStatus,
             finished_at: datetime,
             attempted_at: datetime | None,
@@ -153,7 +176,12 @@ class PostgresOutboxRepository:
 
         result = await self._session.execute(
             update(row)
-            .where(row.id == event_id, row.status == "sending", row.attempts == attempt)
+            .where(
+                row.id == event_id,
+                row.status == "sending",
+                row.attempts == attempt,
+                row.lease_until == lease_until,
+            )
             .values(
                 status=status,
                 first_attempt_at=func.coalesce(row.first_attempt_at, attempted_at),
@@ -167,13 +195,18 @@ class PostgresOutboxRepository:
         return status if result.rowcount == 1 else None
 
     async def cancel_for_alert(self, alert_id: UUID, *, include_sending: bool = True) -> None:
-        statuses = ("pending", "retry", "sending") if include_sending else ("pending", "retry")
-        await self._session.execute(
-            update(NotificationOutboxModel)
-            .where(
-                NotificationOutboxModel.alert_id == alert_id,
-                NotificationOutboxModel.status.in_(statuses),
+        row = NotificationOutboxModel
+        cancellable = (
+            row.status.in_(("pending", "retry", "sending"))
+            if include_sending
+            else or_(
+                row.status.in_(("pending", "retry")),
+                (row.status == "sending") & row.attempt_started_at.is_(None),
             )
-            .values(status="cancelled")
+        )
+        await self._session.execute(
+            update(row)
+            .where(row.alert_id == alert_id, cancellable)
+            .values(status="cancelled", lease_until=None, next_attempt_at=None)
         )
         await self._session.flush()
