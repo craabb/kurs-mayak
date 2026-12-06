@@ -7,3 +7,4 @@ sqlalchemy[asyncio]>=2.0
 
 aiogram>=3.0,<4.0
 httpx>=0.27,<1.0
+aiohttp>=3.9,<4.0
