@@ -5,6 +5,7 @@ from contextlib import AbstractAsyncContextManager
 from datetime import datetime
 from typing import Protocol
 from uuid import UUID
+from contracts import OutboxStatus
 
 from contracts import Alert, AssetPair, DialogSession, OutboxEvent, Quote, SeriesKind, TriggerEvent
 
@@ -64,23 +65,28 @@ class OutboxRepository(Protocol):
         """Выборка событий, готовных к отправке (pending/retry с next_attempt_at <= now)."""
         ...
 
-    async def lease(self, event_id: UUID, *, until: datetime) -> bool:
-        """Перевод pending/retry → sending. False, если событие уже занято или ушло."""
-        ...
+    async def lease(
+            self, event_id: UUID, *, now: datetime, until: datetime, expected_attempts: int
+    ) -> bool: ...
 
-    async def mark_sent(
-        self, event_id: UUID, *, telegram_message_id: int, sent_at: datetime
-    ) -> None: ...
+    async def expire_leases(self, now: datetime) -> None: ...
 
-    async def mark_retry(
-        self, event_id: UUID, *, next_attempt_at: datetime, error: str
-    ) -> None: ...
+    async def mark_attempt_started(
+        self, event_id: UUID, *, attempt: int, started_at: datetime
+    ) -> bool: ...
 
-    async def mark_failed(self, event_id: UUID, *, error: str) -> None: ...
-
-    async def mark_unknown(self, event_id: UUID, *, error: str) -> None:
-        """Обрыв после отправки: факт принятия Telegram неизвестен (HLD 8.1)."""
-        ...
+    async def finish_delivery(
+            self,
+            event_id: UUID,
+            *,
+            attempt: int,
+            status: OutboxStatus,
+            finished_at: datetime,
+            attempted_at: datetime | None,
+            next_attempt_at: datetime | None = None,
+            message_id: int | None = None,
+            error: str | None = None,
+    ) -> OutboxStatus | None: ...
 
     async def cancel_for_alert(self, alert_id: UUID, *, include_sending: bool = True) -> None:
         """Отмена pending/retry/sending при удалении уведомления (HLD 6.3)."""
@@ -139,6 +145,10 @@ class IdGenerator(Protocol):
 class DeliveryFailed(Exception):
     """Адаптер установил, что сообщение не отправлено."""
 
+class DeliveryRetry(DeliveryFailed):
+    def __init__(self, retry_after: int) -> None:
+        super().__init__("TelegramRetryAfter")
+        self.retry_after = retry_after
 
 class DeliveryUncertain(Exception):
     """У адаптера нет подтверждения, дошло ли сообщение."""
