@@ -74,16 +74,21 @@ def test_false_to_true_produces_complete_event_and_preserves_input(condition, pr
     assert payload["chat_id"] == before.chat_id
 
 
-@pytest.mark.parametrize("condition,prices", [
-    ("ge", ["99", "100", "101", "100", "99", "100", "102"]),
-    ("le", ["101", "100", "99", "100", "101", "100", "98"]),
+@pytest.mark.parametrize("condition,outside,inside", [
+    ("ge", "99", "101"),
+    ("le", "101", "99"),
+    ("ge", "99.9999999999999999999999999999", "100.0000000000000000000000000001"),
+    ("le", "100.0000000000000000000000000001", "99.9999999999999999999999999999"),
 ])
-def test_repeat_in_same_zone_is_silent_and_new_crossing_gets_next_sequence(condition, prices):
+def test_repeat_in_same_zone_is_silent_and_new_crossing_gets_next_sequence(condition, outside, inside):
     state = initial(condition=condition, seq=5)
     event_steps, sequences = [], []
+    prices = [outside, "100", inside, "100", outside, "100", inside]
     for step, price in enumerate(prices):
         state, event = evaluate(state, point(price, step))
+        assert state.alert.last_match is (step not in (0, 4))
         if event:
+            assert event.price == Decimal("100")
             event_steps.append(step)
             sequences.append(event.trigger_seq)
     assert event_steps == [1, 5]

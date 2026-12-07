@@ -56,6 +56,24 @@ async def test_conversion_retains_unrounded_amount():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("direction,amount,price,display", [
+    ("to_quote", "1", "1.004999", "1,00 USD"),
+    ("to_quote", "1", "1.005000", "1,01 USD"),
+    ("to_quote", "1", "1.005001", "1,01 USD"),
+    ("to_base", "2.0000000299", "2", "1,00000001 BTC"),
+    ("to_base", "2.0000000300", "2", "1,00000002 BTC"),
+    ("to_base", "2.0000000301", "2", "1,00000002 BTC"),
+    ("to_base", "0.000000019999", "2", "Менее 0,00000001 BTC"),
+    ("to_base", "0.000000020000", "2", "0,00000001 BTC"),
+    ("to_base", "0.000000020001", "2", "0,00000001 BTC"),
+])
+async def test_crypto_rounding_boundaries(direction, amount, price, display):
+    service, pair_id, _ = make_service("crypto", "BTC", price)
+    result = await service.convert(pair_id, direction, amount)
+    assert result.display_value == display
+
+
+@pytest.mark.asyncio
 async def test_crypto_amount_precision_is_checked_before_getting_quote():
     service, pair_id, rates = make_service("crypto", "BTC", "1")
     with pytest.raises(AppError) as error:

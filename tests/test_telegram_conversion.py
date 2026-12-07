@@ -1,6 +1,7 @@
 """KURS-28 through the real Dispatcher, market services and HTTP adapter."""
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -9,7 +10,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID
 
-from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendMessage
 from aiogram.types import CallbackQuery, Chat, Message, Update, User
@@ -49,22 +49,23 @@ class Store:
 
 
 class Scenario:
-    def __init__(self, monkeypatch):
+    def __init__(self, monkeypatch, bot):
         self.store = Store()
         self.clock = SimpleNamespace(value=NOW)
         self.clock.now = lambda: self.clock.value
         self.failure = False
         self.price = Decimal("100000")
+        self.quote_age = timedelta(0)
         self.requests = []
 
         def respond(request):
             self.requests.append(request)
             if self.failure:
                 return httpx.Response(503)
-            timestamp = str(int(self.clock.now().timestamp()))
+            timestamp = str(int((self.clock.now() - self.quote_age).timestamp()))
             if str(request.url) == BITSTAMP_URL:
                 return httpx.Response(200, json=[
-                    {"pair": pair, "last": str(price), "timestamp": timestamp, "market_type": "SPOT"}
+                    {"pair": pair, "timestamp": timestamp, **({"last": str(price)} if price is not None else {})}
                     for pair, price in [
                         ("BTC/USD", self.price), ("BTC/EUR", self.price),
                         ("ETH/USD", Decimal("2000")), ("ETH/EUR", Decimal("1800")),
@@ -121,8 +122,8 @@ class Scenario:
         self.dispatcher = entrypoint.create_dispatcher(
             Sessions(), rate_service=self.market.rates, conversion_service=self.market.conversion
         )
-        self.bot = Bot("123456:TEST")
-        self.network = AsyncMock(return_value=True)
+        self.bot = bot
+        self.network = AsyncMock(wraps=bot.session.make_request)
         self.bot.session.make_request = self.network
         self.sequence = 0
 
@@ -173,11 +174,11 @@ class Scenario:
 
 
 @pytest_asyncio.fixture
-async def scenario(monkeypatch):
-    scenario = Scenario(monkeypatch)
-    yield scenario
-    await scenario.http.aclose()
-    await scenario.bot.session.close()
+async def scenario(monkeypatch, telegram_api):
+    bot, _ = telegram_api
+    scenario = Scenario(monkeypatch, bot)
+    async with scenario.http:
+        yield scenario
 
 
 def rendered(calls):
@@ -186,6 +187,46 @@ def rendered(calls):
 
 def labels(calls):
     return [row[0].text for row in rendered(calls).reply_markup.inline_keyboard]
+
+
+@pytest.mark.asyncio
+async def test_main_menu_and_unknown_command(scenario, telegram_api):
+    _, requests = telegram_api
+    await scenario.send("/start")
+    method, form = requests[-1]
+    assert method == "sendMessage" and form["text"] == "Главное меню"
+    buttons = json.loads(form["reply_markup"])["inline_keyboard"]
+    assert [row[0]["text"] for row in buttons] == [
+        "Курс валют", "Криптовалюта", "Динамика", "Уведомления",
+    ]
+    assert all(len(row[0]["callback_data"].encode()) <= 64 for row in buttons)
+    before = scenario.current
+    await scenario.send("/unknown")
+    assert requests[-1][1]["text"] == "Команда не распознана. Используйте /start или /cancel."
+    assert scenario.current == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("section,base,base_codes,quote_codes", [
+    ("rate", "USD", ["EUR", "RUB", "USD"], ["EUR", "RUB"]),
+    ("crypto", "BTC", ["BTC", "ETH"], ["EUR", "RUB", "USD"]),
+    ("crypto", "ETH", ["BTC", "ETH"], ["EUR", "RUB", "USD"]),
+])
+async def test_catalogue_shows_supported_bases_and_quotes(scenario, section, base, base_codes, quote_codes):
+    await scenario.send("/start")
+    assert labels(await scenario.click(f"m:{section}")) == base_codes + ["Назад", "Главное меню"]
+    assert labels(await scenario.click(f"b:{base}")) == quote_codes + ["Назад", "Главное меню"]
+
+
+@pytest.mark.asyncio
+async def test_unsupported_cryptocurrency_message(scenario):
+    await scenario.send("/start")
+    await scenario.click("m:crypto")
+    before = scenario.current
+    (notice,) = await scenario.click("b:DOGE")
+    assert isinstance(notice, AnswerCallbackQuery)
+    assert notice.text == "Криптовалюта не поддерживается" and notice.show_alert
+    assert scenario.current == before and not scenario.requests
 
 
 @pytest.mark.asyncio
@@ -207,6 +248,7 @@ async def test_real_dispatcher_shows_quote_and_keeps_calculation_after_refresh(s
 @pytest.mark.parametrize("kind,direction,amount,expected", [
     ("fiat", "to_quote", " 2,00 ", "191,00 RUB"),
     ("crypto", "to_quote", "0.001", "100,00 USD"),
+    ("crypto", "to_quote", "0,00000001", "0,00 USD"),
     ("crypto", "to_base", "100", "0,00100000 BTC"),
     ("crypto", "to_base", "0.000001", "Менее 0,00000001 BTC"),
 ])
@@ -233,21 +275,29 @@ async def test_crypto_has_explicit_bidirectional_choice_and_input_currency(scena
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value,error", [
-    ("abc", "Введите числовое значение"), ("NaN", "Введите числовое значение"),
-    ("Infinity", "Введите числовое значение"), ("1e3", "Введите числовое значение"),
-    ("0", "Значение должно быть больше нуля"), ("-2", "Значение должно быть больше нуля"),
-    ("0.000000001", "Допустимо не более 8 знаков после запятой"),
+@pytest.mark.parametrize("kind,value,error", [
+    ("fiat", "abc", "Введите числовое значение"),
+    ("fiat", "0", "Значение должно быть больше нуля"),
+    ("fiat", "-2", "Значение должно быть больше нуля"),
+    ("crypto", "abc", "Введите числовое значение"),
+    ("crypto", "NaN", "Введите числовое значение"),
+    ("crypto", "Infinity", "Введите числовое значение"),
+    ("crypto", "1e3", "Введите числовое значение"),
+    ("crypto", "0", "Значение должно быть больше нуля"),
+    ("crypto", "-2", "Значение должно быть больше нуля"),
+    ("crypto", "0.000000001", "Допустимо не более 8 знаков после запятой"),
 ])
-async def test_input_error_keeps_dialog_and_accepts_corrected_amount(scenario, value, error):
-    await scenario.begin()
+async def test_input_error_keeps_dialog_and_accepts_corrected_amount(scenario, kind, value, error):
+    await scenario.begin(kind=kind)
     calls = await scenario.send(value)
     assert scenario.current.state == AMOUNT
-    assert error in rendered(calls).text and "Введите сумму в BTC" in rendered(calls).text
+    currency, expected = ("USD", "95,50 RUB") if kind == "fiat" else ("BTC", "100000,00 USD")
+    assert error in rendered(calls).text and f"Введите сумму в {currency}" in rendered(calls).text
+    assert "Результат:" not in rendered(calls).text
     assert len(scenario.requests) == 1
-    retry = await scenario.send("0,001")
+    retry = await scenario.send("1")
     assert scenario.current.state == RESULT
-    assert "Результат: 100,00 USD" in rendered(retry).text
+    assert f"Результат: {expected}" in rendered(retry).text
 
 
 @pytest.mark.asyncio
@@ -266,14 +316,56 @@ async def test_expired_quote_error_allows_retry_and_uses_updated_quote(scenario)
 
 
 @pytest.mark.asyncio
-async def test_unavailable_rate_can_be_retried_from_quote_screen(scenario):
+@pytest.mark.parametrize("section,base,quote,message,price", [
+    ("rate", "USD", "RUB", "Данные о курсе временно недоступны.", "95.5"),
+    ("crypto", "BTC", "USD", "Криптовалютные данные временно недоступны.", "100000"),
+])
+async def test_unavailable_rate_can_be_retried_from_quote_screen(scenario, section, base, quote, message, price):
     scenario.failure = True
-    error = await scenario.choose()
-    assert "временно недоступны" in rendered(error).text
+    error = await scenario.choose(section, base, quote)
+    assert message in rendered(error).text
+    assert f"1 {base} =" not in rendered(error).text
     assert "Рассчитать" in labels(error)
     scenario.failure = False
     retry = await scenario.click("r:refresh")
-    assert "1 BTC = 100000 USD" in rendered(retry).text
+    assert f"1 {base} = {price} {quote}" in rendered(retry).text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("price", [None, "invalid", "0", "-1"], ids=["missing", "nonnumeric", "zero", "negative"])
+async def test_invalid_crypto_price_is_unavailable(scenario, price):
+    scenario.price = price
+    text = rendered(await scenario.choose()).text
+    assert "Криптовалютные данные временно недоступны." in text
+    assert "1 BTC =" not in text and not scenario.store.cached
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("section,base,quote,message", [
+    ("rate", "USD", "RUB", "Свежая котировка временно недоступна."),
+    ("crypto", "BTC", "USD", "Криптовалютные данные временно недоступны."),
+])
+async def test_quote_age_boundary_on_screen_and_conversion(scenario, section, base, quote, message):
+    await scenario.choose(section, base, quote)
+    scenario.clock.value += timedelta(seconds=300)
+    fresh = rendered(await scenario.click("r:refresh")).text
+    assert "03.12.2026 10:00 UTC" in fresh and len(scenario.requests) == 1
+
+    scenario.clock.value += timedelta(seconds=1)
+    scenario.quote_age = timedelta(seconds=301)
+    expired = rendered(await scenario.click("r:refresh")).text
+    assert message in expired and f"1 {base} =" not in expired
+    assert len(scenario.requests) == 2  # Successful HTTP response with an expired timestamp.
+    await scenario.click("c:start")
+    if section == "crypto":
+        await scenario.click("c:to_quote")
+    blocked = rendered(await scenario.send("1")).text
+    assert message in blocked and "Результат:" not in blocked
+    assert scenario.current.state == AMOUNT and len(scenario.requests) == 3
+
+    scenario.quote_age = timedelta(0)
+    recovered = rendered(await scenario.send("1")).text
+    assert "Результат:" in recovered and "03.12.2026 10:05 UTC" in recovered
 
 
 @pytest.mark.asyncio
