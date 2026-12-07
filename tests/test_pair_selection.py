@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, create_autospec
 from uuid import UUID
 
 import pytest
+import pytest_asyncio
 from aiogram import Bot, Dispatcher
 from aiogram.enums import ChatType
 from aiogram.methods import AnswerCallbackQuery, EditMessageText
@@ -51,14 +52,14 @@ class Dialogs:
 
 
 class BotScenario:
-    def __init__(self) -> None:
+    def __init__(self, bot: Bot) -> None:
         self.dialogs = Dialogs({UUID(int=1): DialogSession(UUID(int=1), MENU, {}, 1)})
         self.pairs = [
             AssetPair(row["id"], row["base_code"], row["quote_code"], row["kind"])
             for row in PAIRS
         ]
-        self.network = AsyncMock(return_value=True)
-        self.bot = Bot("123456:TEST")
+        self.bot = bot
+        self.network = AsyncMock(wraps=bot.session.make_request)
         self.bot.session.make_request = self.network
         self.dispatcher = Dispatcher()
         self.dispatcher.include_router(create_pair_selection_router(self.open_dialog, self.load_pairs))
@@ -110,9 +111,10 @@ class BotScenario:
         await self.dispatcher.feed_update(self.bot, Update(update_id=2, message=message))
 
 
-@pytest.fixture
-def scenario():
-    return BotScenario()
+@pytest_asyncio.fixture
+async def scenario(telegram_api):
+    bot, _ = telegram_api
+    return BotScenario(bot)
 
 
 def rendered(calls):
@@ -439,6 +441,7 @@ async def test_dynamics_from_main_menu_to_result(
 @pytest.mark.parametrize("kind,base,quote,missing", [
     ("fiat", "USD", "RUB", "start"),
     ("crypto", "BTC", "EUR", "end"),
+    ("crypto", "ETH", "USD", "all"),
 ])
 async def test_dynamics_incomplete_history_allows_retry(scenario, history, kind, base, quote, missing):
     await choose_dynamics_pair(scenario, kind, base, quote)
@@ -449,7 +452,8 @@ async def test_dynamics_incomplete_history_allows_retry(scenario, history, kind,
         dynamics_quote(pair_id, "105", start + timedelta(hours=12)),
         dynamics_quote(pair_id, "95", DYNAMICS_NOW),
     ]
-    history.get_series.return_value = points[1:] if missing == "start" else points[:-1]
+    incomplete = {"start": points[1:], "end": points[:-1], "all": []}
+    history.get_series.return_value = incomplete[missing]
 
     calls = await scenario.click("d:1")
     assert "Недостаточно исторических данных для анализа за весь выбранный период." in rendered(calls).text

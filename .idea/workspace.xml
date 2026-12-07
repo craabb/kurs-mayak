@@ -6,12 +6,11 @@
   <component name="ChangeListManager">
     <list default="true" id="72f7666f-52a8-42d7-bf5f-4f64e035274d" name="Changes" comment="">
       <change beforePath="$PROJECT_DIR$/.idea/kurs-mayak.iml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/kurs-mayak.iml" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/.idea/misc.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/misc.xml" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/README.md" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/application.py" beforeDir="false" afterPath="$PROJECT_DIR$/application.py" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/bot.py" beforeDir="false" afterPath="$PROJECT_DIR$/bot.py" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/requirements.txt" beforeDir="false" afterPath="$PROJECT_DIR$/requirements.txt" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tests/test_alert_evaluator.py" beforeDir="false" afterPath="$PROJECT_DIR$/tests/test_alert_evaluator.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tests/test_conversion.py" beforeDir="false" afterPath="$PROJECT_DIR$/tests/test_conversion.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tests/test_pair_selection.py" beforeDir="false" afterPath="$PROJECT_DIR$/tests/test_pair_selection.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/tests/test_telegram_conversion.py" beforeDir="false" afterPath="$PROJECT_DIR$/tests/test_telegram_conversion.py" afterDir="false" />
     </list>
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />
@@ -65,13 +64,17 @@
     "RunOnceActivity.ShowReadmeOnStart": "true",
     "RunOnceActivity.TerminalTabsStorage.copyFrom.TerminalArrangementManager.252": "true",
     "RunOnceActivity.git.unshallow": "true",
-    "git-widget-placeholder": "main",
+    "git-widget-placeholder": "feature/QA-02",
+    "go.import.settings.migrated": "true",
     "ignore.virus.scanning.warn.message": "true",
     "last_opened_file_path": "C:/Users/polli/kurs-mayak/infrastructure/db",
     "node.js.detected.package.eslint": "true",
     "node.js.detected.package.tslint": "true",
     "node.js.selected.package.eslint": "(autodetect)",
-    "node.js.selected.package.tslint": "(autodetect)"
+    "node.js.selected.package.tslint": "(autodetect)",
+    "project.structure.last.edited": "Modules",
+    "project.structure.proportion": "0.0",
+    "project.structure.side.proportion": "0.0"
   }
 }]]></component>
   <component name="RecentsManager">
